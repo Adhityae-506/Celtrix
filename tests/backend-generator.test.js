@@ -2,11 +2,29 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { generateBackend } from "../utils/customGenerators/backendGenerator.js";
+
+const tempProjects = new Set();
+
+afterEach(() => {
+  for (const projectPath of tempProjects) {
+    fs.rmSync(projectPath, { recursive: true, force: true });
+  }
+
+  tempProjects.clear();
+});
 
 async function generate(config) {
   const projectPath = fs.mkdtempSync(path.join(os.tmpdir(), "celtrix-backend-"));
+  tempProjects.add(projectPath);
+  fs.symlinkSync(
+    path.join(process.cwd(), "node_modules"),
+    path.join(projectPath, "node_modules"),
+    "junction"
+  );
   const isTs = (config.language ?? "typescript") === "typescript";
   await generateBackend({
     projectPath,
@@ -18,11 +36,44 @@ async function generate(config) {
     isTs,
     ext: isTs ? "ts" : "js",
   });
+
   const apiDir = path.join(projectPath, "apps", "api");
   return {
+    projectPath,
+    apiDir,
     source: fs.readFileSync(path.join(apiDir, "src", `index.${isTs ? "ts" : "js"}`), "utf-8"),
+    envSource: fs.readFileSync(path.join(apiDir, "src", `env.${isTs ? "ts" : "js"}`), "utf-8"),
     pkg: JSON.parse(fs.readFileSync(path.join(apiDir, "package.json"), "utf-8")),
   };
+}
+
+function runEnvModule(apiDir, envOverrides = {}) {
+  const envFile = path.join(apiDir, "src", "env.js");
+
+  const childEnv = {
+    ...process.env,
+    DATABASE_URL: "",
+    DIRECT_URL: "",
+    ...envOverrides,
+  };
+
+  // Ensure the test uses an actually unset PORT when not specified.
+  if (!Object.hasOwn(envOverrides, "PORT")) {
+    delete childEnv.PORT;
+  }
+
+  return spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import(${JSON.stringify(pathToFileURL(envFile).href)}).then(({ env }) => console.log(env.PORT))`,
+    ],
+    {
+      encoding: "utf-8",
+      env: childEnv,
+    }
+  );
 }
 
 test("Fastify generates a Fastify server, not Express", async () => {
@@ -51,4 +102,168 @@ test("the runtime decides how the API runs", async () => {
   const bun = await generate({ backend: "express", runtime: "bun" });
   assert.equal(bun.pkg.scripts.dev, "bun --watch src/index.ts");
   assert.equal(bun.pkg.scripts.start, "bun src/index.ts");
+});
+test("environment module generates validation for required variables", async () => {
+  const { envSource } = await generate({});
+
+  assert.ok(envSource.includes("DATABASE_URL"));
+  assert.ok(envSource.includes("PORT must be a valid integer"));
+  assert.ok(envSource.includes("Invalid environment configuration"));
+  assert.ok(envSource.includes("Copy .env.example to .env"));
+});
+
+test("environment validation is generated for Express, Hono, and Fastify", async () => {
+  for (const backend of ["express", "hono", "fastify"]) {
+    const { envSource } = await generate({ backend });
+
+    assert.ok(envSource.includes("DATABASE_URL"), backend);
+    assert.ok(envSource.includes("PORT must be a valid integer"), backend);
+    assert.ok(envSource.includes("Invalid environment configuration"), backend);
+    assert.ok(envSource.includes("Copy .env.example to .env"), backend);
+  }
+});
+
+test("Supabase Prisma requires both database URLs", async () => {
+  const { envSource } = await generate({
+    database: { type: "postgres", provider: "supabase" },
+    orm: "prisma",
+  });
+
+  assert.ok(envSource.includes("required('DATABASE_URL')"));
+  assert.ok(envSource.includes("required('DIRECT_URL')"));
+});
+
+test("non-Supabase database does not require DIRECT_URL", async () => {
+  const { envSource } = await generate({
+    database: { type: "postgres", provider: "docker" },
+    orm: "prisma",
+  });
+
+  assert.ok(envSource.includes("required('DATABASE_URL')"));
+  assert.ok(!envSource.includes("required('DIRECT_URL')"));
+});
+
+test("Supabase credentials remain optional", async () => {
+  const { envSource } = await generate({
+    database: { type: "postgres", provider: "supabase" },
+    orm: "prisma",
+  });
+
+  assert.ok(envSource.includes("process.env.SUPABASE_URL || ''"));
+  assert.ok(envSource.includes("process.env.SUPABASE_SECRET_KEY || ''"));
+});
+
+test("missing DATABASE_URL prevents environment module startup", async () => {
+  const { apiDir } = await generate({ language: "javascript" });
+  const result = runEnvModule(apiDir);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /DATABASE_URL/);
+  assert.match(result.stderr, /Invalid environment configuration/);
+});
+
+test("invalid PORT prevents environment module startup", async () => {
+  const { apiDir } = await generate({ language: "javascript" });
+
+  const result = runEnvModule(apiDir, {
+    DATABASE_URL: "postgresql://localhost:5432/test",
+    PORT: "abc",
+  });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /PORT must be a valid integer/);
+});
+
+test("missing DIRECT_URL prevents Supabase Prisma startup", async () => {
+  const { apiDir } = await generate({
+    language: "javascript",
+    database: { type: "postgres", provider: "supabase" },
+    orm: "prisma",
+  });
+
+  const result = runEnvModule(apiDir, {
+    DATABASE_URL: "postgresql://localhost:5432/test",
+  });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /DIRECT_URL/);
+});
+
+test("valid environment configuration allows startup", async () => {
+  const { apiDir } = await generate({ language: "javascript" });
+
+  const result = runEnvModule(apiDir, {
+    DATABASE_URL: "postgresql://localhost:5432/test",
+    PORT: "3001",
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.replace(/\u001b\[[0-9;]*m/g, "").trim(), "3001");
+});
+
+test("unset PORT defaults to 3001", async () => {
+  const { apiDir } = await generate({ language: "javascript" });
+
+  const result = runEnvModule(apiDir, {
+    DATABASE_URL: "postgresql://localhost:5432/test",
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.replace(/\u001b\[[0-9;]*m/g, "").trim(), "3001");
+});
+
+test("empty and whitespace PORT default to 3001", async () => {
+  const { apiDir } = await generate({ language: "javascript" });
+
+  for (const port of ["", " "]) {
+    const result = runEnvModule(apiDir, {
+      DATABASE_URL: "postgresql://localhost:5432/test",
+      PORT: port,
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.replace(/\u001b\[[0-9;]*m/g, "").trim(), "3001");
+  }
+});
+
+test("PORT accepts minimum and maximum valid values", async () => {
+  const { apiDir } = await generate({ language: "javascript" });
+
+  for (const port of ["1", "65535"]) {
+    const result = runEnvModule(apiDir, {
+      DATABASE_URL: "postgresql://localhost:5432/test",
+      PORT: port,
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.replace(/\u001b\[[0-9;]*m/g, "").trim(), port);
+  }
+});
+
+test("PORT rejects values outside the valid range", async () => {
+  const { apiDir } = await generate({ language: "javascript" });
+
+  for (const port of ["0", "65536", "3000.5", "abc"]) {
+    const result = runEnvModule(apiDir, {
+      DATABASE_URL: "postgresql://localhost:5432/test",
+      PORT: port,
+    });
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /PORT must be a valid integer/);
+  }
+});
+
+test("environment validation reports multiple errors together", async () => {
+  const { apiDir } = await generate({ language: "javascript" });
+
+  const result = runEnvModule(apiDir, {
+    DATABASE_URL: "",
+    PORT: "invalid",
+  });
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /DATABASE_URL/);
+  assert.match(result.stderr, /PORT must be a valid integer/);
+  assert.match(result.stderr, /Copy .env.example to .env/);
 });
